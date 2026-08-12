@@ -7022,6 +7022,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       payload: staleness.details,
     });
 
+    // When a queued run is cancelled because the assignee changed, the wake for
+    // the new owner may have been deferred by enqueueWakeup specifically because
+    // this queued run was the issue's active execution run (the legacyRun
+    // fallback). Unlike running runs (cancelRunInternal), the queued-run
+    // cancellation path never released that slot, so the deferred wake for the
+    // new owner was never promoted and the issue stalled until a later scan
+    // noticed (CMP-199: a reassigned blocker sat ~36h behind such a deferred
+    // wake). Promote now so the new owner gets a live path in the same flow that
+    // invalidated the old one. releaseIssueExecutionAndPromote is a no-op when
+    // there is no deferred wake or the issue already has another execution run.
+    if (staleness.errorCode === "issue_assignee_changed") {
+      try {
+        await releaseIssueExecutionAndPromote(cancelled);
+      } catch (err) {
+        logger.warn(
+          { err, runId: cancelled.id, issueId },
+          "failed to promote deferred wake after assignee-change queued-run cancellation",
+        );
+      }
+    }
+
     return cancelled;
   }
 

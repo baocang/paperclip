@@ -1993,6 +1993,93 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(runs).toHaveLength(0);
   });
 
+  it("invalidates a stale deferred wake and re-dispatches the assigned issue instead of stalling (CMP-199)", async () => {
+    // A deferred_issue_execution wake is a promise to run when the assignee is
+    // free, not a guarantee. If it never promotes (e.g. the assignee stays
+    // saturated), hasActiveExecutionPath still sees it as a live path and the
+    // watchdog skips the issue every cycle — CMP-195 stalled ~36h this way.
+    // Past the SLA the watchdog must invalidate the stale deferred wake and
+    // re-dispatch so recovery latency is bounded.
+    const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+    const staleDeferredId = randomUUID();
+    const staleRequestedAt = new Date(Date.now() - 30 * 60 * 1000); // 30 min ago, past the 5 min SLA
+    await db.insert(agentWakeupRequests).values({
+      id: staleDeferredId,
+      companyId,
+      agentId,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_execution_deferred",
+      payload: { issueId },
+      status: "deferred_issue_execution",
+      requestedAt: staleRequestedAt,
+    });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.staleDeferredWakesInvalidated).toBeGreaterThanOrEqual(1);
+    expect(result.assignmentDispatched).toBe(1);
+    expect(result.issueIds).toContain(issueId);
+
+    const deferredAfter = await db
+      .select({ status: agentWakeupRequests.status })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, staleDeferredId))
+      .then((rows) => rows[0] ?? null);
+    expect(deferredAfter?.status).toBe("skipped");
+
+    // A fresh assignment wake was enqueued for the current assignee so the issue
+    // gets a real execution path instead of sitting behind the stale deferral.
+    const dispatchedWake = await db
+      .select({ reason: agentWakeupRequests.reason, status: agentWakeupRequests.status })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.reason, "issue_assigned"),
+        ),
+      )
+      .then((rows) => rows[0] ?? null);
+    expect(dispatchedWake).not.toBeNull();
+
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs.length).toBeGreaterThanOrEqual(1);
+    if (runs[0]?.id) {
+      await waitForRunToSettle(heartbeat, runs[0].id);
+    }
+  });
+
+  it("treats a fresh deferred wake as a viable path and skips recovery within the SLA (CMP-199)", async () => {
+    const { companyId, agentId, issueId } = await seedAssignedTodoNoRunFixture();
+    const freshDeferredId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: freshDeferredId,
+      companyId,
+      agentId,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_execution_deferred",
+      payload: { issueId },
+      status: "deferred_issue_execution",
+      requestedAt: new Date(Date.now() - 10_000), // 10s ago, within the 5 min SLA
+    });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.staleDeferredWakesInvalidated).toBe(0);
+    expect(result.assignmentDispatched).toBe(0);
+    expect(result.skipped).toBeGreaterThanOrEqual(1);
+
+    // Fresh deferred wake is left intact to fire within the SLA.
+    const deferredAfter = await db
+      .select({ status: agentWakeupRequests.status })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, freshDeferredId))
+      .then((rows) => rows[0] ?? null);
+    expect(deferredAfter?.status).toBe("deferred_issue_execution");
+  });
+
   it("skips budget-blocked assigned todo work with no prior run and continues the sweep", async () => {
     const blocked = await seedAssignedTodoNoRunFixture();
     const unblocked = await seedAssignedTodoNoRunFixture();

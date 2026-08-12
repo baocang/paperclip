@@ -71,6 +71,13 @@ const ACTIVE_RUN_OUTPUT_EVIDENCE_TAIL_BYTES = 8 * 1024;
 const STRANDED_ISSUE_RECOVERY_ORIGIN_KIND = RECOVERY_ORIGIN_KINDS.strandedIssueRecovery;
 const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND = RECOVERY_ORIGIN_KINDS.staleActiveRunEvaluation;
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
+// A deferred_issue_execution wake is a promise to run when the assignee is free,
+// not a guarantee of execution. If the assignee stays saturated or deferred-wake
+// promotion stalls, it can sit forever while the stranded-issue watchdog treats it
+// as a live execution path (CMP-199: a reassigned blocker stalled ~36h behind one).
+// Bound it: a deferred wake only counts as a viable path while it is fresh. Past
+// this age the watchdog invalidates it and re-dispatches, capping recovery latency.
+export const STRANDED_RECOVERY_DEFERRED_WAKE_STALE_MS = 5 * 60 * 1000;
 const SESSIONED_LOCAL_ADAPTERS = new Set([
   "claude_local",
   "codex_local",
@@ -582,6 +589,83 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       )
       .limit(1)
       .then((rows) => Boolean(rows[0]));
+  }
+
+  // A real (queued/running/scheduled_retry) heartbeat run for the issue. Unlike a
+  // deferred wake, a run is actual in-flight execution and must always suppress
+  // recovery. Kept separate from deferred-wake viability so the watchdog can bound
+  // the latter without ever displacing a genuinely executing run.
+  async function hasActiveExecutionRunForIssue(companyId: string, issueId: string) {
+    return db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
+  }
+
+  async function assessDeferredWakeViability(
+    companyId: string,
+    issueId: string,
+    now: Date,
+  ): Promise<{ freshDeferredWakeExists: boolean; staleDeferredWakeIds: string[] }> {
+    const rows = await db
+      .select({
+        id: agentWakeupRequests.id,
+        requestedAt: agentWakeupRequests.requestedAt,
+      })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+        ),
+      );
+    const staleCutoff = new Date(now.getTime() - STRANDED_RECOVERY_DEFERRED_WAKE_STALE_MS);
+    const staleDeferredWakeIds: string[] = [];
+    let freshDeferredWakeExists = false;
+    for (const row of rows) {
+      if (row.requestedAt && row.requestedAt.getTime() < staleCutoff.getTime()) {
+        staleDeferredWakeIds.push(row.id);
+      } else {
+        freshDeferredWakeExists = true;
+      }
+    }
+    return { freshDeferredWakeExists, staleDeferredWakeIds };
+  }
+
+  // Invalidate deferred wakes that have aged past the SLA without promoting to a
+  // run. They are no longer treated as a live path and must not ghost-fire later
+  // once the watchdog re-dispatches a fresh wake for the current assignee. The
+  // status guard makes this safe against a concurrent promotion that claims the
+  // same row: only a still-deferred row is touched, so at most one of the two
+  // writers wins and no duplicate run is created.
+  async function invalidateDeferredWakes(
+    companyId: string,
+    wakeIds: string[],
+    reason: string,
+    now: Date,
+  ) {
+    if (wakeIds.length === 0) return 0;
+    const updated = await db
+      .update(agentWakeupRequests)
+      .set({ status: "skipped", finishedAt: now, updatedAt: now, error: reason })
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          inArray(agentWakeupRequests.id, wakeIds),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        ),
+      )
+      .returning({ id: agentWakeupRequests.id });
+    return updated.length;
   }
 
   async function enqueueStrandedIssueRecovery(input: {
@@ -2475,9 +2559,12 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       orphanBlockersAssigned: 0,
       successfulRunHandoffEscalated: 0,
       escalated: 0,
+      staleDeferredWakesInvalidated: 0,
       skipped: 0,
       issueIds: [] as string[],
     };
+
+    const now = new Date();
 
     for (const issue of candidates) {
       const agentId = issue.assigneeAgentId;
@@ -2493,8 +2580,51 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       }
 
       if (await hasActiveExecutionPath(issue.companyId, issue.id)) {
-        result.skipped += 1;
-        continue;
+        // hasActiveExecutionPath counts a deferred_issue_execution wake as a live
+        // path. That is correct for a *fresh* deferred wake (the assignee is just
+        // busy and it will fire when free), but a deferred wake can also stall
+        // indefinitely — e.g. when the assignee stays saturated or promotion gaps
+        // — and then treating it as live silently suppresses recovery (CMP-199:
+        // a reassigned blocker sat ~36h behind a deferred wake that never ran).
+        // Bound it: if there is no real run and every deferred wake is stale,
+        // invalidate them and fall through to re-dispatch instead of skipping.
+        const hasRealRun = await hasActiveExecutionRunForIssue(issue.companyId, issue.id);
+        if (hasRealRun) {
+          result.skipped += 1;
+          continue;
+        }
+        const deferredViability = await assessDeferredWakeViability(
+          issue.companyId,
+          issue.id,
+          now,
+        );
+        const invalidated = await invalidateDeferredWakes(
+          issue.companyId,
+          deferredViability.staleDeferredWakeIds,
+          "deferred_wake_stale_stranded_recovery",
+          now,
+        );
+        if (invalidated > 0) {
+          result.staleDeferredWakesInvalidated += invalidated;
+          logger.warn(
+            {
+              companyId: issue.companyId,
+              issueId: issue.id,
+              identifier: issue.identifier,
+              assigneeAgentId: issue.assigneeAgentId,
+              invalidated,
+              staleDeferredWakeIds: deferredViability.staleDeferredWakeIds,
+            },
+            "stranded-issue watchdog invalidated stale deferred wake(s); re-dispatching for current assignee",
+          );
+        }
+        if (invalidated === 0 && deferredViability.freshDeferredWakeExists) {
+          // Fresh deferred wake still within SLA — give it a chance to fire.
+          result.skipped += 1;
+          continue;
+        }
+        // Otherwise: stale deferred wakes were cleared (or none existed). Fall
+        // through to recovery so the current assignee gets a fresh execution path.
       }
 
       if (await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)) {
